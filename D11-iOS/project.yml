@@ -1,0 +1,17 @@
+name: SmartLabel
+options:
+  deploymentTarget:
+    iOS: '16.0'
+targets:
+  SmartLabel:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.smartlabel.d11
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: 智能标签打印
+        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: 连接精臣标签打印机
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        SWIFT_VERSION: '5.0'
