@@ -41,6 +41,8 @@ final class Printer: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var writer: CBCharacteristic?
     private var notifier: CBCharacteristic?
     private var probePending = false
+    private var lastRx = ""
+    private var repeatedRx = 0
     private var writeType: CBCharacteristicWriteType = .withResponse
     private var queue: [Data] = []
     private var pending = Set<CBUUID>()
@@ -131,10 +133,11 @@ final class Printer: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         timeout?.cancel()
         report("通信接口已订阅，正在查询打印机状态")
         probePending = true
-        p.writeValue(packet(0xDC,[1]), for:w,type:writeType)
+        p.writeValue(packet(0x40,[1]), for:w,type:writeType)
+        log("发送设备信息查询 40 01")
         let task = DispatchWorkItem { [weak self] in
             guard let self = self, self.probePending else { return }
-            self.probePending = false; self.report("接口已连接，但状态查询未收到有效响应，请复制日志")
+            self.probePending = false; self.ready = true; self.report("接口已订阅，查询未确认；允许手动测试一张")
         }
         timeout = task; DispatchQueue.main.asyncAfter(deadline:.now()+8,execute:task)
     }
@@ -142,10 +145,16 @@ final class Printer: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         guard peripheral === p else { return }
         if let error = error { log("接收错误：\(error.localizedDescription)"); return }
         guard let data = c.value else { return }
-        log("收到 \(c.uuid): " + data.map { String(format:"%02X", Int($0)) }.joined(separator:" "))
+        let hex = data.map { String(format:"%02X", Int($0)) }.joined(separator:" ")
+        if hex == lastRx { repeatedRx += 1; if repeatedRx % 20 == 0 { log("相同响应重复 \(repeatedRx) 次：\(hex)") } }
+        else { lastRx = hex; repeatedRx = 0; log("收到 \(c.uuid): " + hex) }
         let bytes = Array(data)
-        if probePending, notifier === c, bytes.count >= 7, bytes[0] == 0x55, bytes[1] == 0x55, bytes[2] == 0xDD, bytes.count == Int(bytes[3])+7, bytes.suffix(2) == [0xAA,0xAA], bytes[2..<(bytes.count-3)].reduce(UInt8(0), ^) == bytes[bytes.count-3] {
-            probePending = false; timeout?.cancel(); ready = true; report("打印机已响应状态查询，可以测试打印")
+        guard notifier === c, bytes.count >= 7, bytes[0] == 0x55, bytes[1] == 0x55, bytes.count == Int(bytes[3])+7, bytes.suffix(2) == [0xAA,0xAA], bytes[2..<(bytes.count-3)].reduce(UInt8(0), ^) == bytes[bytes.count-3] else { return }
+        if probePending {
+            probePending = false; timeout?.cancel(); ready = true
+            report(bytes[2] == 0x41 ? "设备信息已响应，可以测试打印" : "收到设备响应，协议尚未确认；允许手动测试一张")
+        } else if busy && bytes[2] == 0xDB {
+            log("打印期间收到 DB 响应，含义未确认，请检查实际出纸")
         }
     }
     private func packet(_ command: UInt8, _ payload: [UInt8]) -> Data {
@@ -169,7 +178,7 @@ final class Printer: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             for x in 0..<cols where pixels[y*cols+x] < 128 { bits[x/8] |= UInt8(128 >> (x%8)); counts[min(2,x*3/cols)] += 1 }
             frames.append(packet(0x85,be(y)+counts+[1]+bits))
         }
-        frames += [packet(0xE3,[1]),packet(0xF3,[1])]
+        frames += [packet(0xE3,[1]),packet(0xA3,[1]),packet(0xF3,[1])]
         let max = p.maximumWriteValueLength(for:writeType)
         guard max > 0 else { report("无效的蓝牙传输长度"); return }
         queue = frames.flatMap { frame in stride(from:0,to:frame.count,by:max).map { Data(frame[$0..<min($0+max,frame.count)]) } }
@@ -184,7 +193,9 @@ final class Printer: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         guard let p = peripheral, busy, writer === w else { return }
         if queue.isEmpty { sendTimeout?.cancel(); busy = false; report("数据已发送，请检查实际出纸"); return }
         if writeType == .withoutResponse && !p.canSendWriteWithoutResponse { return }
-        p.writeValue(queue.removeFirst(), for:w,type:writeType)
+        let chunk = queue.removeFirst()
+        if chunk.count >= 3, chunk[0] == 0x55, chunk[1] == 0x55, chunk[2] != 0x85 { log("发送指令 " + chunk.map { String(format:"%02X", Int($0)) }.joined(separator:" ")) }
+        p.writeValue(chunk, for:w,type:writeType)
         if writeType == .withoutResponse { DispatchQueue.main.asyncAfter(deadline:.now()+0.04) { self.sendNext(w) } }
     }
     func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) {
@@ -195,7 +206,7 @@ final class Printer: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         if probePending, let error = error { probePending = false; timeout?.cancel(); report("状态查询写入失败：\(error.localizedDescription)"); return }
         guard busy else { return }
         if let error = error { sendTimeout?.cancel(); busy = false; queue = []; report("发送失败：\(error.localizedDescription)"); return }
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.025) { self.sendNext(c) }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.08) { self.sendNext(c) }
     }
 
 }
