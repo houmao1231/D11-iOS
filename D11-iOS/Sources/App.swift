@@ -338,33 +338,52 @@ struct ContentView: View {
         if base.kind == "文字" { design.items[i].font = min(48,max(8,base.font*f)) }
         clamp(i)
     }
+    private func moveItem(_ id: UUID, translation: CGSize, canvas: CGSize) {
+        guard canvas.width > 0, canvas.height > 0,
+              let i = design.items.firstIndex(where: { $0.id == id }) else { return }
+        if dragOrigin == nil {
+            dragOrigin = CGPoint(x: design.items[i].x, y: design.items[i].y)
+        }
+        selected = id
+        guard let origin = dragOrigin else { return }
+        design.items[i].x = Double(origin.x + translation.width / canvas.width)
+        design.items[i].y = Double(origin.y + translation.height / canvas.height)
+        clamp(i)
+    }
+    private func scaleItem(_ id: UUID, amount: CGFloat) {
+        selected = id
+        if scaleOrigin == nil { scaleOrigin = design.items.first(where: { $0.id == id }) }
+        if let base = scaleOrigin, base.id == id { resize(id, from: base, factor: Double(amount)) }
+    }
+    private func itemOverlay(_ item: LabelItem, size: CGSize) -> some View {
+        let r = rect(item, size)
+        return LabelSelectionOverlay(bounds: r, isSelected: selected == item.id,
+            onSelect: { selected = item.id },
+            onDrag: { moveItem(item.id, translation: $0, canvas: size) },
+            onDragEnd: { dragOrigin = nil },
+            onScale: { scaleItem(item.id, amount: $0) },
+            onScaleEnd: { scaleOrigin = nil })
+    }
+    @ViewBuilder private func previewImage(size: CGSize) -> some View {
+        if let img = image() {
+            Image(uiImage: img).interpolation(.none).resizable().frame(width: size.width, height: size.height)
+        } else {
+            Text("编码过长或元素太小").foregroundColor(.red).font(.caption)
+        }
+    }
+    private func canvas(size: CGSize) -> some View {
+        ZStack(alignment: .topLeading) {
+            Color.white
+            previewImage(size: size)
+            ForEach(design.items) { item in itemOverlay(item, size: size) }
+        }
+        .coordinateSpace(name: "labelCanvas")
+        .clipped()
+        .border(Color.gray)
+    }
     private func preview() -> some View {
-        GeometryReader { geo in
-            let size = geo.size
-            ZStack(alignment:.topLeading) {
-                Color.white
-                if let img = image() { Image(uiImage:img).interpolation(.none).resizable().frame(width:size.width,height:size.height) }
-                else { Text("编码过长或元素太小").foregroundColor(.red).font(.caption) }
-                ForEach(design.items) { item in
-                    let r = rect(item,size)
-                    Rectangle().fill(Color.blue.opacity(selected == item.id ? 0.08 : 0.001))
-                        .overlay(Rectangle().stroke(selected == item.id ? Color.blue : Color.gray.opacity(0.4),style:StrokeStyle(lineWidth:1,dash:[4])))
-                        .frame(width:r.width,height:r.height).position(x:r.midX,y:r.midY)
-                        .onTapGesture { selected = item.id }
-                        .gesture(DragGesture().onChanged { g in
-                            guard let i = design.items.firstIndex(where:{$0.id == item.id}) else { return }
-                            if dragOrigin == nil { dragOrigin = CGPoint(x:design.items[i].x,y:design.items[i].y) }
-                            selected = item.id
-                            if let origin = dragOrigin { design.items[i].x = origin.x+g.translation.width/size.width; design.items[i].y = origin.y+g.translation.height/size.height; clamp(i) }
-                        }.onEnded { _ in dragOrigin = nil })
-                        .simultaneousGesture(MagnificationGesture().onChanged { amount in
-                            selected = item.id
-                            if scaleOrigin == nil { scaleOrigin = design.items.first(where: { $0.id == item.id }) }
-                            if let base = scaleOrigin, base.id == item.id { resize(item.id,from:base,factor:Double(amount)) }
-                        }.onEnded { _ in scaleOrigin = nil })
-                }
-            }.clipped().border(Color.gray)
-        }.aspectRatio(design.length/design.width,contentMode:.fit)
+        GeometryReader { geo in canvas(size: geo.size) }
+            .aspectRatio(CGFloat(design.length / design.width), contentMode: .fit)
     }
     private func printCurrent() {
         guard let img = image(), let cg = img.cgImage, !design.items.isEmpty else { message = "标签为空或编码尺寸不足，请调整"; return }
@@ -435,7 +454,7 @@ struct ContentView: View {
                     if !store.error.isEmpty { Text(store.error).foregroundColor(.red) }
                 }
                 Section("打印") { Text(printer.status); Button("打印当前标签") { printCurrent() }.disabled(!printer.ready || printer.busy || image() == nil || design.items.isEmpty); Text("条形码使用 Code 128，仅支持 ASCII；短标签可能需要缩短编码。避免元素重叠，打印后请扫码验证。").font(.caption) }
-            }.navigationTitle("标签编辑 V0.5") }.tabItem { Label("编辑",systemImage:"square.and.pencil") }
+            }.navigationTitle("标签编辑 V0.5.1") }.tabItem { Label("编辑",systemImage:"square.and.pencil") }
             NavigationStack { Form {
                 Section("打印机") { Text(printer.status); Button("搜索 D11") { printer.scan() }; Button("断开连接") { printer.disconnect() }; Button("重新连接") { printer.reconnect() }; ForEach(printer.devices,id:\.identifier) { p in Button(p.name ?? "D11") { printer.connect(p) } } }
                 Section("蓝牙调试日志") { Button("复制完整日志") { UIPasteboard.general.string = printer.logs.joined(separator:"\n") }; Text(printer.logs.suffix(25).joined(separator:"\n")).font(.system(size:11,design:.monospaced)).textSelection(.enabled) }
@@ -451,5 +470,40 @@ struct ContentView: View {
             }
         }.onChange(of:content) { newValue in lastContent = newValue }
         .onChange(of: (try? JSONEncoder().encode(design)) ?? Data()) { data in if !data.isEmpty { saved = data } }
+    }
+}
+
+private struct LabelSelectionOverlay: View {
+    let bounds: CGRect
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onDrag: (CGSize) -> Void
+    let onDragEnd: () -> Void
+    let onScale: (CGFloat) -> Void
+    let onScaleEnd: () -> Void
+
+    private var drag: some Gesture {
+        DragGesture(coordinateSpace: .named("labelCanvas"))
+            .onChanged { value in onDrag(value.translation) }
+            .onEnded { _ in onDragEnd() }
+    }
+    private var pinch: some Gesture {
+        MagnificationGesture()
+            .onChanged { value in onScale(value) }
+            .onEnded { _ in onScaleEnd() }
+    }
+    var body: some View {
+        Rectangle()
+            .fill(Color.blue.opacity(isSelected ? 0.08 : 0.001))
+            .overlay {
+                Rectangle().stroke(isSelected ? Color.blue : Color.gray.opacity(0.4),
+                                   style: StrokeStyle(lineWidth: 1, dash: [4]))
+            }
+            .frame(width: bounds.width, height: bounds.height)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onSelect)
+            .gesture(drag)
+            .simultaneousGesture(pinch)
+            .position(x: bounds.midX, y: bounds.midY)
     }
 }
