@@ -45,6 +45,10 @@ final class Printer: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     private var repeatedRx = 0
     private var writeType: CBCharacteristicWriteType = .withResponse
     private var queue: [Data] = []
+    private var awaiting: UInt8?
+    private var rxBuffer = Data()
+    private var writing = false
+    private var generation = 0
     private var pending = Set<CBUUID>()
     private var candidates: [CBCharacteristic] = []
     private var timeout: DispatchWorkItem?
@@ -70,7 +74,7 @@ final class Printer: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
     }
     func disconnect() {
         timeout?.cancel(); sendTimeout?.cancel(); central.stopScan()
-        let old = peripheral; peripheral = nil; ready = false; busy = false; writer = nil; notifier = nil; probePending = false; queue = []; pending = []; candidates = []
+        let old = peripheral; peripheral = nil; ready = false; busy = false; writer = nil; notifier = nil; probePending = false; queue = []; awaiting = nil; writing = false; rxBuffer = Data(); generation += 1; pending = []; candidates = []
         if let old = old { central.cancelPeripheralConnection(old) }
         report("已断开")
     }
@@ -131,30 +135,26 @@ final class Printer: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
         if let error = error { timeout?.cancel(); report("通知订阅失败：\(error.localizedDescription)"); return }
         guard c.isNotifying, let w = writer else { return }
         timeout?.cancel()
-        report("通信接口已订阅，正在查询打印机状态")
-        probePending = true
-        p.writeValue(packet(0x40,[1]), for:w,type:writeType)
-        log("发送设备信息查询 40 01")
-        let task = DispatchWorkItem { [weak self] in
-            guard let self = self, self.probePending else { return }
-            self.probePending = false; self.ready = true; self.report("接口已订阅，查询未确认；允许手动测试一张")
-        }
-        timeout = task; DispatchQueue.main.asyncAfter(deadline:.now()+8,execute:task)
+        ready = true
+        report("通信接口已订阅，可以测试打印")
     }
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
-        guard peripheral === p else { return }
-        if let error = error { log("接收错误：\(error.localizedDescription)"); return }
-        guard let data = c.value else { return }
-        let hex = data.map { String(format:"%02X", Int($0)) }.joined(separator:" ")
-        if hex == lastRx { repeatedRx += 1; if repeatedRx % 20 == 0 { log("相同响应重复 \(repeatedRx) 次：\(hex)") } }
-        else { lastRx = hex; repeatedRx = 0; log("收到 \(c.uuid): " + hex) }
-        let bytes = Array(data)
-        guard notifier === c, bytes.count >= 7, bytes[0] == 0x55, bytes[1] == 0x55, bytes.count == Int(bytes[3])+7, bytes.suffix(2) == [0xAA,0xAA], bytes[2..<(bytes.count-3)].reduce(UInt8(0), ^) == bytes[bytes.count-3] else { return }
-        if probePending {
-            probePending = false; timeout?.cancel(); ready = true
-            report(bytes[2] == 0x41 ? "设备信息已响应，可以测试打印" : "收到设备响应，协议尚未确认；允许手动测试一张")
-        } else if busy && bytes[2] == 0xDB {
-            log("打印期间收到 DB 响应，含义未确认，请检查实际出纸")
+        guard peripheral === p, notifier === c, let data = c.value, error == nil else { return }
+        rxBuffer.append(data)
+        while rxBuffer.count >= 7 {
+            let bytes = Array(rxBuffer)
+            if bytes[0] != 0x55 || bytes[1] != 0x55 { rxBuffer.removeFirst(); continue }
+            let n = Int(bytes[3]) + 7
+            if bytes.count < n { return }
+            let frame = Array(bytes.prefix(n))
+            if frame.suffix(2) != [0xAA,0xAA] || frame[2..<(n-3)].reduce(UInt8(0), ^) != frame[n-3] { rxBuffer.removeFirst(); continue }
+            rxBuffer.removeFirst(n)
+            let cmd = frame[2]
+            if cmd != 0xDC && cmd != 0xDD { log("收到 " + frame.map { String(format:"%02X", Int($0)) }.joined(separator:" ")) }
+            guard busy, awaiting == cmd else { continue }
+            guard frame[3] == 1, frame[4] == 1 else { failPrint("设备未确认指令 \(String(cmd,radix:16))"); return }
+            awaiting = nil
+            if !writing, let w = writer { scheduleNext(w) }
         }
     }
     private func packet(_ command: UInt8, _ payload: [UInt8]) -> Data {
@@ -172,41 +172,70 @@ final class Printer: NSObject, ObservableObject, CBCentralManagerDelegate, CBPer
             ctx.draw(cg, in: CGRect(x:0,y:0,width:cols,height:rows)); return true
         }
         guard ok else { return }
-        var frames = [packet(0x21,[3]),packet(0x23,[1]),packet(0x01,[1]),packet(0x03,[1]),packet(0x13,be(rows)+be(cols))]
-        for y in 0..<rows {
-            var bits = [UInt8](repeating:0,count:(cols+7)/8); var counts = [UInt8](repeating:0,count:3)
-            for x in 0..<cols where pixels[y*cols+x] < 128 { bits[x/8] |= UInt8(128 >> (x%8)); counts[min(2,x*3/cols)] += 1 }
-            frames.append(packet(0x85,be(y)+counts+[1]+bits))
+        var frames = [packet(0x23,[1]),packet(0x21,[2]),packet(0x01,[1]),packet(0x20,[1]),packet(0x03,[1]),packet(0x13,be(rows)),packet(0x15,[0,1])]
+        // Captured D11 uses a fixed 96-dot head, 3 groups of 32 dots.
+        var y = 0
+        while y < rows {
+            var bits = [UInt8](repeating:0,count:12)
+            var counts = [UInt8](repeating:0,count:3)
+            var positions: [Int] = []
+            for x in 0..<cols where pixels[y*cols+x] < 128 {
+                bits[x/8] |= UInt8(128 >> (x%8)); counts[x/32] += 1; positions.append(x)
+            }
+            if positions.isEmpty {
+                var run = 1
+                while y+run < rows && run < 255 && !pixels[((y+run)*cols)..<((y+run+1)*cols)].contains(where: { $0 < 128 }) { run += 1 }
+                frames.append(packet(0x84,be(y)+[UInt8(run)])); y += run; continue
+            }
+            if positions.count <= 5 {
+                frames.append(packet(0x83,be(y)+counts+[1]+positions.flatMap { be($0) }))
+            } else { frames.append(packet(0x85,be(y)+counts+[1]+bits)) }
+            y += 1
         }
-        frames += [packet(0xE3,[1]),packet(0xA3,[1]),packet(0xF3,[1])]
+        frames += [packet(0xE3,[1]),packet(0xE0,[0,1]),packet(0xF3,[1])]
         let max = p.maximumWriteValueLength(for:writeType)
-        guard max > 0 else { report("无效的蓝牙传输长度"); return }
-        queue = frames.flatMap { frame in stride(from:0,to:frame.count,by:max).map { Data(frame[$0..<min($0+max,frame.count)]) } }
-        busy = true; report("发送测试任务")
-        let task = DispatchWorkItem { [weak self] in
-            guard let self = self, self.busy else { return }; self.disconnect(); self.report("发送超时，请检查是否出纸，勿直接重复打印")
-        }
-        sendTimeout = task; DispatchQueue.main.asyncAfter(deadline:.now()+90, execute:task)
+        guard frames.allSatisfy({ $0.count <= max }) else { report("蓝牙单包长度不足，未发送任务"); return }
+        queue = frames; awaiting = nil; writing = false; generation += 1
+        busy = true; report("V0.6.0 发送抓包协议任务 \(cols)×\(rows)")
         sendNext(w)
     }
+    private func failPrint(_ message: String) {
+        sendTimeout?.cancel(); queue = []; awaiting = nil; writing = false; busy = false; generation += 1
+        report(message + "；请检查出纸，重新连接后再试")
+        ready = false
+    }
+    private func scheduleNext(_ w: CBCharacteristic, delay: Double = 0.025) {
+        let token = generation
+        DispatchQueue.main.asyncAfter(deadline:.now()+delay) { [weak self] in
+            guard let self = self, self.generation == token else { return }; self.sendNext(w)
+        }
+    }
     private func sendNext(_ w: CBCharacteristic) {
-        guard let p = peripheral, busy, writer === w else { return }
-        if queue.isEmpty { sendTimeout?.cancel(); busy = false; report("数据已发送，请检查实际出纸"); return }
+        guard let p = peripheral, busy, writer === w, !writing, awaiting == nil else { return }
+        if queue.isEmpty { sendTimeout?.cancel(); busy = false; report("打印结束指令已确认，请核对实际出纸"); return }
         if writeType == .withoutResponse && !p.canSendWriteWithoutResponse { return }
-        let chunk = queue.removeFirst()
-        if chunk.count >= 3, chunk[0] == 0x55, chunk[1] == 0x55, chunk[2] != 0x85 { log("发送指令 " + chunk.map { String(format:"%02X", Int($0)) }.joined(separator:" ")) }
-        p.writeValue(chunk, for:w,type:writeType)
-        if writeType == .withoutResponse { DispatchQueue.main.asyncAfter(deadline:.now()+0.04) { self.sendNext(w) } }
+        let frame = queue.removeFirst(); let cmd = frame[2]
+        let responses: [UInt8:UInt8] = [0x23:0x33,0x21:0x31,0x01:0x02,0x20:0x30,0x03:0x04,0x13:0x14,0x15:0x16,0xE3:0xE4,0xF3:0xF4]
+        awaiting = responses[cmd]; writing = true
+        sendTimeout?.cancel()
+        let token = generation
+        let task = DispatchWorkItem { [weak self] in
+            guard let self = self, self.busy, self.generation == token else { return }
+            self.failPrint("指令 \(String(cmd,radix:16)) 传输或响应超时")
+        }
+        sendTimeout = task; DispatchQueue.main.asyncAfter(deadline:.now()+12,execute:task)
+        if ![UInt8(0x83),0x84,0x85].contains(cmd) { log("发送 " + frame.map { String(format:"%02X",Int($0)) }.joined(separator:" ")) }
+        p.writeValue(frame,for:w,type:writeType)
+        if writeType == .withoutResponse { writing = false; if awaiting == nil { scheduleNext(w,delay:cmd == 0xE0 ? 0.5 : 0.025) } }
     }
     func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) {
-        guard peripheral === p, writeType == .withoutResponse, let w = writer else { return }; sendNext(w)
+        guard peripheral === p, writeType == .withoutResponse, let w = writer else { return }; scheduleNext(w)
     }
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
-        guard peripheral === p, writer === c else { return }
-        if probePending, let error = error { probePending = false; timeout?.cancel(); report("状态查询写入失败：\(error.localizedDescription)"); return }
-        guard busy else { return }
-        if let error = error { sendTimeout?.cancel(); busy = false; queue = []; report("发送失败：\(error.localizedDescription)"); return }
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.08) { self.sendNext(c) }
+        guard peripheral === p, writer === c, busy else { return }
+        writing = false
+        if let error = error { failPrint("发送失败：\(error.localizedDescription)"); return }
+        if awaiting == nil { scheduleNext(c,delay:queue.first.map { $0[2] == 0xF3 } == true ? 0.5 : 0.025) }
     }
 
 }
@@ -465,7 +494,7 @@ struct ContentView: View {
                     if !store.error.isEmpty { Text(store.error).foregroundColor(.red) }
                 }
                 Section("打印") { Text(printer.status); Button("打印当前标签") { printCurrent() }.disabled(!printer.ready || printer.busy || image() == nil || design.items.isEmpty); Text("条形码使用 Code 128，仅支持 ASCII；短标签可能需要缩短编码。避免元素重叠，打印后请扫码验证。").font(.caption) }
-            }.navigationTitle("标签编辑 V0.5.1") }.tabItem { Label("编辑",systemImage:"square.and.pencil") }
+            }.navigationTitle("标签编辑 V0.6.0") }.tabItem { Label("编辑",systemImage:"square.and.pencil") }
             NavigationStack { Form {
                 Section("打印机") { Text(printer.status); Button("搜索 D11") { printer.scan() }; Button("断开连接") { printer.disconnect() }; Button("重新连接") { printer.reconnect() }; ForEach(printer.devices,id:\.identifier) { p in Button(p.name ?? "D11") { printer.connect(p) } } }
                 Section("蓝牙调试日志") { Button("复制完整日志") { UIPasteboard.general.string = printer.logs.joined(separator:"\n") }; Text(printer.logs.suffix(25).joined(separator:"\n")).font(.system(size:11,design:.monospaced)).textSelection(.enabled) }
